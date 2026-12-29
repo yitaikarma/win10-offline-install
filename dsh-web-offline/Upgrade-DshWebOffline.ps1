@@ -87,10 +87,29 @@ param(
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 
+# Do NOT trust $PSScriptRoot to locate this script: on some Windows PowerShell hosts it binds
+# as an EMPTY STRING and Split-Path/Join-Path then fail with "cannot bind ... empty string"
+# (README trap 23). Resolve it in the body, three levels deep; the Path-property probe matters
+# because a script BLOCK has no Path and StrictMode makes a missing property terminating.
+$scriptDir = $PSScriptRoot
+if (-not $scriptDir) {
+    $myCommand = $MyInvocation.MyCommand
+    if ($myCommand -and $myCommand.PSObject.Properties['Path'] -and $myCommand.Path) {
+        $scriptDir = Split-Path -Parent $myCommand.Path
+    }
+}
+if (-not $scriptDir) { $scriptDir = (Get-Location).Path }
+
 # Windows PowerShell 5.1 compatibility: Join-Path has no -AdditionalChildPath
 # before PowerShell 6.0, so it must NEVER take three or more positional
 # arguments. Nest the calls. Nothing here uses ??, ?:, ::new(), -AsHashtable,
 # $IsWindows, Get-Error or any other PowerShell 6/7-only surface.
+
+# Platform-suffixed package naming is not uniform (README trap 20): win32, windows or the
+# 'win' shorthand (sherpa-onnx-win-x64), scoped or not, optional -msvc suffixes. Shared contract constants (asserted by the
+# preflight against Make/Install/Verify).
+$PlatformPattern = '(^|[-/])(win32|windows|win|darwin|macos|mac|linux|freebsd|android|sunos)-(x64|arm64|arm|ia32|ppc64|s390x|riscv64)(-|$)'
+$Win32X64Pattern = '(^|[-/])(win32|windows|win)-x64(-|$)'
 
 function Write-Step([string]$Text) { Write-Host "`n==> $Text" -ForegroundColor Cyan }
 function Write-Ok([string]$Text)   { Write-Host "    OK  $Text" -ForegroundColor Green }
@@ -186,6 +205,41 @@ function Test-PortFree([int]$Port) {
     }
 }
 
+# Platform-suffixed package directories under a node_modules root (README trap 20: the naming
+# is not uniform - win32/windows, scoped or not, -msvc suffixes). Only win32-x64 is valid for
+# this bundle; anything else means the cache or the tree was resolved for another platform.
+function Get-PlatformPackages([string]$NodeModulesRoot) {
+    $native = New-Object System.Collections.Generic.List[string]
+    $foreign = New-Object System.Collections.Generic.List[string]
+    if (-not (Test-Path $NodeModulesRoot)) {
+        return [pscustomobject]@{ Native = @(); Foreign = @() }
+    }
+    $nmRoots = New-Object System.Collections.Generic.List[string]
+    $nmRoots.Add($NodeModulesRoot)
+    foreach ($nested in @(Get-ChildItem -Path $NodeModulesRoot -Recurse -Directory -Filter 'node_modules' -Force -ErrorAction SilentlyContinue)) {
+        $nmRoots.Add($nested.FullName)
+    }
+    $candidates = New-Object System.Collections.Generic.List[string]
+    foreach ($nmRoot in $nmRoots) {
+        foreach ($entry in @(Get-ChildItem -Path $nmRoot -Directory -Force -ErrorAction SilentlyContinue)) {
+            if ($entry.Name -eq 'node_modules') { continue }
+            if ($entry.Name.StartsWith('@')) {
+                foreach ($scoped in @(Get-ChildItem -Path $entry.FullName -Directory -Force -ErrorAction SilentlyContinue)) {
+                    $candidates.Add("$($entry.Name)/$($scoped.Name)")
+                }
+            } else {
+                $candidates.Add($entry.Name)
+            }
+        }
+    }
+    foreach ($name in @($candidates | Sort-Object -Unique)) {
+        if ("$name" -match $PlatformPattern) {
+            if ("$name" -match $Win32X64Pattern) { $native.Add("$name") } else { $foreign.Add("$name") }
+        }
+    }
+    return [pscustomobject]@{ Native = @($native); Foreign = @($foreign) }
+}
+
 # 401 from the browser-trust fence means the server is up; PS 5.1 throws on any
 # non-2xx, so the status has to be read off the exception.
 function Test-HttpResponding([string]$HostName, [int]$Port, [int]$TimeoutSec = 5) {
@@ -231,7 +285,13 @@ $lastGoodFile = Join-Path $InstallRoot 'last-known-good.txt'
 $consoleLog  = Join-Path $logsDir 'web-console.log'
 if (-not $BackupRoot) { $BackupRoot = Join-Path $InstallRoot 'backups' }
 $dshHome = [Environment]::GetEnvironmentVariable('DSH_HOME')
-if (-not $dshHome) { $dshHome = Join-Path $env:USERPROFILE '.dsh' }
+if (-not $dshHome) {
+    # USERPROFILE -> HOME -> cwd (README trap 22), so this path is also exercisable off-Windows.
+    $homeForDsh = $env:USERPROFILE
+    if (-not $homeForDsh) { $homeForDsh = $env:HOME }
+    if (-not $homeForDsh) { $homeForDsh = (Get-Location).Path }
+    $dshHome = Join-Path $homeForDsh '.dsh'
+}
 
 if (-not (Test-Path $currentFile)) {
     throw "$InstallRoot does not look like a DeepSeek Harness install (no current.txt). Run Install-DshWebOffline.ps1 from a bundle first."
@@ -359,6 +419,9 @@ function Assert-VersionTree([string]$VersionDir, [string]$ExpectedVersion, $Nati
         }
     }
     if ($missing.Count -gt 0) { throw "win32-x64 native package(s) missing from $VersionDir`: $($missing -join ', ')" }
+    # ...and nothing from another platform (README trap 20).
+    $scan = Get-PlatformPackages (Get-AppModulesDir $VersionDir)
+    if ($scan.Foreign.Count -gt 0) { throw "$VersionDir contains packages for another platform: $($scan.Foreign -join ', ')" }
     $launcher = Get-ChildItem -Path $VersionDir -File -ErrorAction SilentlyContinue |
                 Where-Object { $_.BaseName -eq 'dsh' -and $_.Extension -in '.cmd', '.ps1', '.exe' } |
                 Select-Object -First 1
@@ -420,9 +483,7 @@ if ($Rollback) {
 # ---------------------------------------------------------------- verify bundle
 Write-Step 'Verifying the new bundle'
 
-if (-not $BundleDir) {
-    if ($PSScriptRoot) { $BundleDir = $PSScriptRoot } else { $BundleDir = (Get-Location).Path }
-}
+if (-not $BundleDir) { $BundleDir = $scriptDir }
 $BundleDir = [System.IO.Path]::GetFullPath($BundleDir)
 $manifestPath = Join-Path $BundleDir 'bundle-manifest.json'
 if (-not (Test-Path $manifestPath)) { throw "bundle-manifest.json not found in $BundleDir. Pass -BundleDir <folder of the new bundle>." }
@@ -432,8 +493,12 @@ $mode = Get-Prop $manifest 'mode'
 if (-not $mode) { $mode = if (Test-Path (Join-Path $BundleDir 'app')) { 'app' } else { 'npmcache' } }
 $newVersion = Get-Prop $manifest 'dshVersion'
 if (-not $newVersion) { throw 'bundle-manifest.json has no dshVersion - this is not a dsh bundle.' }
+# Three-way schema guard (see Install-DshWebOffline.ps1): refuse a newer schema, tolerate older.
 $manifestSchema = Get-Prop $manifest 'schemaVersion'
-if ($null -ne $manifestSchema -and [int]$manifestSchema -ne 1) { throw "Unsupported manifest schemaVersion $manifestSchema." }
+if ($null -ne $manifestSchema) {
+    if ([int]$manifestSchema -gt 1) { throw "This bundle declares manifest schemaVersion $manifestSchema; this script understands 1. Use the Upgrade script that shipped with the bundle." }
+    if ([int]$manifestSchema -lt 1) { Write-Note "Bundle uses the older manifest schemaVersion $manifestSchema - continuing." }
+}
 $nodeFloor = Get-Prop $manifest 'nodeFloor'
 if (-not $nodeFloor) { $nodeFloor = '22.19.0' }
 $declaredNative = Get-Prop $manifest 'nativePackages'
@@ -614,8 +679,29 @@ try {
             Write-Host "    npm $($npmArgs -join ' ')"
             $npmRun = Invoke-Native -Command 'npm' -Arguments $npmArgs -Show
             if ($npmRun.ExitCode -ne 0) { throw "Offline npm install of $newVersion failed (exit $($npmRun.ExitCode))." }
-            $stillSkipped = @($npmRun.Lines | Where-Object { "$_" -match 'install-scripts\s+@?[^\s(]+\s*\(' })
-            if ($stillSkipped.Count -gt 0) { throw "npm skipped install scripts for: $($stillSkipped -join '; '). The new tree would have incomplete native deps." }
+            # Same recovery as Install: re-run once with every package npm reported as skipped
+            # (a newer upstream dependency may carry a script the manifest never listed).
+            $skipped = New-Object System.Collections.Generic.List[string]
+            foreach ($line in $npmRun.Lines) {
+                if ("$line" -match 'install-scripts\s+(@?[^\s(]+)\s*\(') {
+                    $pkg = $Matches[1]
+                    $at = $pkg.LastIndexOf('@')
+                    if ($at -gt 0) { $pkg = $pkg.Substring(0, $at) }
+                    if ($pkg -and -not $skipped.Contains($pkg)) { $skipped.Add($pkg) }
+                }
+            }
+            if ($skipped.Count -gt 0) {
+                Write-Note "npm skipped install scripts for: $($skipped -join ', ')"
+                $allow = (@($allowList) + $skipped | Select-Object -Unique) -join ','
+                $retryArgs = @('install', '-g', $pkgSpec, '--prefix', $newVersionDir, '--cache', $cacheStage,
+                               '--offline', '--no-audit', '--no-fund', '--os', 'win32', '--cpu', 'x64',
+                               "--allow-scripts=$allow")
+                Write-Host "    npm $($retryArgs -join ' ')"
+                $retryRun = Invoke-Native -Command 'npm' -Arguments $retryArgs -Show
+                if ($retryRun.ExitCode -ne 0) { throw "Re-running the offline install with the full --allow-scripts list failed (exit $($retryRun.ExitCode))." }
+                $stillSkipped = @($retryRun.Lines | Where-Object { "$_" -match 'install-scripts\s+@?[^\s(]+\s*\(' })
+                if ($stillSkipped.Count -gt 0) { throw "npm still reports skipped install scripts after the full re-run: $($stillSkipped -join '; ')." }
+            }
             Write-Ok "dsh $newVersion installed from the bundle cache"
         }
     }

@@ -166,15 +166,15 @@ foreach ($file in $deliverables) {
 # the failure this catches. When a script grows or shrinks, recompute the README anchors
 # and update this table in the same change.
 $anchorExpectations = @{
-    'Install:188-189' = 'PROCESSOR_ARCHITEW6432'
+    'Install:214-215' = 'PROCESSOR_ARCHITEW6432'
     'Make:362-364'    = 'OSArchitecture'
-    'Install:544'     = 'Installing the Gateway service'
-    'Install:455-469' = 'if \(\$CheckEndpoint\) \{'
-    'Install:223-238' = 'Checking the Node runtime'
-    'Install:298'     = 'needAllow'
+    'Install:570'     = 'Installing the Gateway service'
+    'Install:481-495' = 'if \(\$CheckEndpoint\) \{'
+    'Install:249-264' = 'Checking the Node runtime'
+    'Install:324'     = 'needAllow'
     'Make:20-22'      = 'build on Windows x64'
     'Make:853'        = 'Unblock-File'
-    'Install:170-184' = "# mode 'app'"
+    'Install:196-210' = "# mode 'app'"
 }
 
 # ---------------------------------------------------------------- cross-file contract

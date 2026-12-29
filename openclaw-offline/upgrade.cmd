@@ -9,6 +9,11 @@ rem It backs up state first, then drives the official updater with the release
 rem artifact this bundle carries. Rollback is backup-only: the upgrade migrates
 rem the state database forward and older builds refuse to open it afterwards.
 rem
+rem Extra arguments are forwarded to the script, for example:
+rem     upgrade.cmd -DryRun          (rehearsal: changes nothing)
+rem     upgrade.cmd -RescueTree      (skip the updater, replace the app tree)
+rem     upgrade.cmd -BackupDir D:\Backups\openclaw
+rem
 rem For a rehearsal that changes nothing, run in PowerShell:
 rem     powershell -ExecutionPolicy Bypass -File .\Upgrade-OpenClawOffline.ps1 -DryRun
 rem
@@ -71,7 +76,7 @@ if /i not "%CONFIRM%"=="YES" (
 )
 
 echo.
-powershell -ExecutionPolicy Bypass -File "%~dp0Upgrade-OpenClawOffline.ps1"
+powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0Upgrade-OpenClawOffline.ps1" %*
 set RC=%ERRORLEVEL%
 
 echo.

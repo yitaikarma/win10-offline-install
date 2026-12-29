@@ -62,6 +62,32 @@ param(
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 
+# Diagnostics: an air-gapped host cannot easily paste a stack trace back to the build machine.
+# Record the whole run and turn any terminating error into a compact report: message, the
+# script line, the PowerShell version and the log path. install.cmd passes -NoProfile so a
+# machine-local profile cannot change variables or aliases behind this script's back.
+$installLog = $null
+try {
+    $installLog = Join-Path ([System.IO.Path]::GetTempPath()) ("openclaw-install-{0}.log" -f (Get-Date -Format 'yyyyMMdd-HHmmss'))
+    Start-Transcript -Path $installLog -Force | Out-Null
+} catch {
+    $installLog = $null
+}
+trap {
+    Write-Host ''
+    Write-Host "INSTALL FAILED: $($_.Exception.Message)" -ForegroundColor Red
+    $failureInfo = $_.InvocationInfo
+    if ($failureInfo -and $failureInfo.ScriptName) {
+        Write-Host "  at $($failureInfo.ScriptName):$($failureInfo.ScriptLineNumber)" -ForegroundColor Red
+    }
+    Write-Host "  PowerShell : $($PSVersionTable.PSVersion)" -ForegroundColor Red
+    if ($installLog) {
+        Write-Host "  Log        : $installLog" -ForegroundColor Red
+        try { Stop-Transcript | Out-Null } catch { }
+    }
+    exit 1
+}
+
 # Windows PowerShell 5.1 compatibility (the target host shell): Join-Path has no
 # -AdditionalChildPath there - that parameter is PowerShell 6.0+ - so it must
 # NEVER be called with more than two positional arguments. Nest the calls:
@@ -256,7 +282,7 @@ Write-Step "Installing OpenClaw into $InstallRoot"
 
 if (Test-Path $InstallRoot) {
     if (-not $Force) {
-        throw "$InstallRoot already exists. To UPGRADE an existing install use Upgrade-OpenClawOffline.ps1 from a newer bundle (it keeps state and can be rolled back); to wipe and reinstall from scratch, re-run with -Force (rescue mode)."
+        throw "$InstallRoot already exists. To UPGRADE an existing install use Upgrade-OpenClawOffline.ps1 from a newer bundle (it keeps state and can be rolled back); to wipe and reinstall from scratch, re-run with -Force (rescue mode): install.cmd -Force, or powershell -ExecutionPolicy Bypass -File .\Install-OpenClawOffline.ps1 -Force"
     }
     Write-Note "-Force (rescue mode): removing the existing tree at $InstallRoot"
     Remove-Item -Recurse -Force $InstallRoot
@@ -627,3 +653,9 @@ Write-Host '       openclaw nodes pending ; openclaw nodes approve <id>'
 Write-Host '  4. To upgrade later, bring a NEW bundle and double-click upgrade.cmd there.'
 Write-Host '     Do not re-run this installer with -Force to upgrade: that wipes the tree'
 Write-Host '     (rescue mode) and cannot roll back a migrated state database.'
+
+
+if ($installLog) {
+    try { Stop-Transcript | Out-Null } catch { }
+    Write-Host "  Log         : $installLog" -ForegroundColor DarkGray
+}

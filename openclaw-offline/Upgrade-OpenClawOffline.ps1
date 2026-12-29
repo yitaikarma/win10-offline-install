@@ -86,6 +86,32 @@ param(
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 
+# Diagnostics: an air-gapped host cannot easily paste a stack trace back to the build machine.
+# Record the whole run and turn any terminating error into a compact report: message, the
+# script line, the PowerShell version and the log path. upgrade.cmd passes -NoProfile so a
+# machine-local profile cannot change variables or aliases behind this script's back.
+$upgradeLog = $null
+try {
+    $upgradeLog = Join-Path ([System.IO.Path]::GetTempPath()) ("openclaw-upgrade-{0}.log" -f (Get-Date -Format 'yyyyMMdd-HHmmss'))
+    Start-Transcript -Path $upgradeLog -Force | Out-Null
+} catch {
+    $upgradeLog = $null
+}
+trap {
+    Write-Host ''
+    Write-Host "UPGRADE FAILED: $($_.Exception.Message)" -ForegroundColor Red
+    $failureInfo = $_.InvocationInfo
+    if ($failureInfo -and $failureInfo.ScriptName) {
+        Write-Host "  at $($failureInfo.ScriptName):$($failureInfo.ScriptLineNumber)" -ForegroundColor Red
+    }
+    Write-Host "  PowerShell : $($PSVersionTable.PSVersion)" -ForegroundColor Red
+    if ($upgradeLog) {
+        Write-Host "  Log        : $upgradeLog" -ForegroundColor Red
+        try { Stop-Transcript | Out-Null } catch { }
+    }
+    exit 1
+}
+
 # Windows PowerShell 5.1 compatibility (the target host shell): Join-Path has no
 # -AdditionalChildPath there - that parameter is PowerShell 6.0+ - so it must NEVER be
 # called with more than two positional arguments. Nest the calls instead:
@@ -456,3 +482,9 @@ if ($archivePath) {
     Write-Host '  3. No backup was taken this run - there is no rollback path.'
 }
 Write-Host '  4. Fallback if the updater refused: re-run this script with -RescueTree'
+
+
+if ($upgradeLog) {
+    try { Stop-Transcript | Out-Null } catch { }
+    Write-Host "  Log          : $upgradeLog" -ForegroundColor DarkGray
+}

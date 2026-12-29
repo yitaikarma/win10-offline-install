@@ -63,7 +63,7 @@ dsh 与 openclaw 不同：**本体没有自更新命令**。`dsh --help` 暴露�
   `@deepseek-ai/libreoffice-kit-win32-x64`、`node-addon-require-builtin-win32-x64-msvc`）解析进 cache；
 - 安装脚本**在目标机**执行，此时预编译二进制与平台匹配。
 
-**实测验证链**（构建侧 macOS + Node 26.7.0 + npm 11.19.0，2026-10-09/10）：
+**实测验证链**（构建侧 macOS + Node 26.7.0 + npm 11.19.0）：
 
 1. 手工 warm：`npm install -g @deepseek-ai/dsh@0.2.0-rc.2 --os=win32 --cpu=x64 --ignore-scripts`
    → 成功，cache 282 MB（对照：同一命令**不加** `--ignore-scripts` 会在 koffi 处 cmake 构建失败）；
@@ -71,28 +71,37 @@ dsh 与 openclaw 不同：**本体没有自更新命令**。`dsh --help` 暴露�
 3. 六个 win32-x64 原生包**全部到位**，且树里**没有任何** darwin/linux 平台包；
 4. `npm pack` 出的 `deepseek-ai-dsh-0.2.0-rc.2.tgz` 用 `--offline` 安装 → 成功（升级路径）；
 5. **整跑构建脚本**：`Make-DshWebOfflineBundle.ps1 -Mode npmcache` 在 macOS 上 exit 0，
-   产出 bundle 293 MB（cache 287 MB / 2,333 文件、docs 6.6 MB / 568 页、tgz 的 SHA256 与 manifest 一致、
+   产出 bundle ~274 MB（cache ~246 MB / ~2.26k 文件、docs 568 页、tgz 的 SHA256 与 manifest 一致、
    `_cachewarm` 中间产物自动清理）；
 6. **整跑目标机安装路径**：用 **bundle 自带的 `npm-cache`** 执行
    `npm install -g <bundle>/dsh-<版本>.tgz --offline --os win32 --cpu x64` → 成功，
-   再用 `Install-DshWebOffline.ps1` 里的原生包校验逻辑复核该树 → 6/6 通过。
+   再用 `Install-DshWebOffline.ps1` 里的原生包校验逻辑复核该树 → **6/6 通过**；
+7. **整跑安装脚本**（在 macOS 上跑到 Windows 专有步骤为止）：bundle 校验（含 tgz 的 SHA256）→
+   Node 下限 → 用 bundle 自带 cache 离线落盘（536 包，12 s）→ **原生包校验 6/6 通过** →
+   平台扫描通过，随后停在 “No dsh launcher found” —— 这是宿主平台差异，不是缺陷：Windows 上 npm
+   会在前缀根生成 `dsh.cmd`/`dsh.ps1`，而 macOS 上是 `bin/dsh`（无扩展名；与 openclaw 包相同的布局假设）。
 
-> 注意第 6 步里的 `--os win32 --cpu x64`：在 macOS 上**不加**这两个参数会按宿主平台解析出
-> darwin 依赖（实测如此），所以本地复现目标机时必须显式带上。安装/升级脚本本身也显式带这两个参数，
-> 使目标机的解析与 cache 预热完全一致，而不依赖宿主平台探测。
+> 第 6/7 步里的 `--os win32 --cpu x64`：在 macOS 上**不加**这两个参数会按宿主平台解析出 darwin
+> 依赖（实测如此），所以本地复现目标机时必须显式带上。安装/升级脚本本身也显式带这两个参数
+> （安装侧还额外带 `--ignore-scripts` 之外的平台钉死），使目标机解析与 cache 预热完全一致。
 
-7. **整跑安装脚本**（在 macOS 上跑到 Windows 专有步骤为止）：`Install-DshWebOffline.ps1
-   -BundleDir <bundle> -InstallRoot <dir>` 依次通过 bundle 校验（含 tgz 的 SHA256）→ Node 下限 →
-   用 **bundle 自带的 cache** 离线落盘（536 包，12 s）→ **原生包校验 6/6 通过**，随后停在
-   “No dsh launcher found” —— 这是宿主平台差异，不是缺陷：Windows 上 npm 会在前缀根生成
-   `dsh.cmd`/`dsh.ps1`，而 macOS 上是 `bin/dsh`（无扩展名，与 openclaw 包相同的布局假设）。
-   第 4–7 步里依赖 Windows 的部分（robocopy、计划任务、launcher、冒烟启动）仍未实机验证。
+8. **平台包扫描（README 陷阱 20）**：构建脚本不再依赖写死的原生包名单，而是**递归**扫描整棵树
+   （陷阱 17：npm 11 把依赖嵌在包内），匹配 `(^|[-/])(win32|windows|win|darwin|…)-(x64|arm64|…)`
+   这类命名：出现任何非 win32-x64 的包即**构建失败**；一个都没有也失败（说明预热没拉到可选依赖）。
+   实测 6 个 win32-x64 包、0 个外平台包。安装侧对新树做同样的扫描，作为最后一道闸。
+9. **`Verify-DshWebBundle.ps1`**（随包交付，零参数）：manifest 字段 → tarball SHA256 → app 树或
+   npm cache 与 manifest 记录的文件数/字节数比对 → 记录的原生包是否在位 + 平台扫描 → docs → 自包含清单 →
+   冒烟（app 模式 + win32 主机）。额外提供 `-OfflineInstallCheck`：用 bundle 自己的 cache 在临时前缀里
+   真装一遍（`--offline --os win32 --cpu x64 --ignore-scripts`）并复扫结果 —— 这是 npmcache 包
+   在出货前唯一能证明"cache 真的够用"的检查。
+10. **honest `npm view`**（两条路径实测）：默认 `~/.npm` 被 root 占用时给出**可执行**报错
+    （"root-owned npm cache is the usual cause: set `$env:npm_config_cache`，或 `-DshVersion <版本>`"），
+    绝不把 npm 的报错文本当版本号；给了私有 cache 时正确解析出 `0.2.0-rc.2`。
 
-> 反向证据：把第 7 步里的 `npm_config_ignore_scripts` 去掉（即按脚本默认行为放行安装脚本）后，
-> 安装会在 **koffi 的 `cnoke --prebuild`** 处失败——因为脚本在构建机平台上找不到预编译二进制，
-> 回退 cmake 源码构建而失败。这既解释了 `--ignore-scripts` 的必要性，也说明 **npmcache 模式依赖
-> 目标机自己跑通这些脚本**；目标机是 win32-x64，预编译在位（见第 4 节实测），但若目标机上仍失败，
-> 就该改用 app 模式（在 Windows x64 上构建）。
+11. **npm 12 的真实拒绝清单 + 解析器实测**：用 `npm@12.2.0` 复现目标机的默认拒绝行为，拿到原文并确认
+    安装/构建两侧的解析正则从中提取的正是 npm 报告的那几个包（含 manifest 种子里没有的 `@google/genai`）；
+    带上并集后再跑，blocked 计数为 0。同时确认 `npm 11.19` 不打印这段清单（11.x 执行全部脚本），
+    所以这段逻辑在 11.x 上是空转而非误判。
 
 **app 模式仍然是首选**：安装脚本零网络、零 npm 解析，且原生依赖是在目标平台上装好的。
 

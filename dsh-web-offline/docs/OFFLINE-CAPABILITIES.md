@@ -17,6 +17,20 @@
 | 网络 | 安装、启动均**不需要**外网；模型推理走内网端点 | **实测**（构建侧断网环境代理指向关闭端口仍可启动并渲染 UI） |
 | 权限 | 全程用户级：不写 HKLM、不装服务、PATH 只改用户级 | 脚本 |
 
+## 1.1 安装前先证明"U 盘拷贝没坏"
+
+bundle 自带 `Verify-DshWebBundle.ps1`，**零参数**、只读：核对 manifest 字段、tarball 的 SHA256、
+载荷（app 树或 npm cache）与 manifest 记录的文件数/字节数、记录的原生包是否在位、平台包是否纯净、
+docs 与自包含清单，最后在 app 模式 + win32 主机上做冒烟测试。
+
+```powershell
+cd <bundle 目录>
+Get-ChildItem -Recurse | Unblock-File
+powershell -ExecutionPolicy Bypass -File .\Verify-DshWebBundle.ps1
+```
+
+它退出 0 才继续安装；失败说明拷贝损坏，回构建侧重做，不要在这台机器上硬装。
+
 ## 2. 能做什么
 
 - `dsh web`：把 Web UI 起在 **loopback**（默认 `127.0.0.1:3080`），用本机浏览器访问。**实测**：全新 `DSH_HOME` 首启即可渲染，`web` profile 的两个 bundle（`@deepseek-ai/dsh-base`、`@deepseek-ai/dsh-web-app`）直接从**安装树**解析，**不需要 pnpm install、不需要 registry**。
@@ -53,9 +67,11 @@ win32-x64 安装树里的架构绑定包：
 
 必须真正执行安装脚本的包：`koffi`、`node-pty`、`protobufjs`、`@deepseek-ai/dsh-subprocess-local`。
 
-- `npm >= 11.16`：只在 `--allow-scripts=<包名>` 里列出的包会跑脚本（其余只警告）；
-  `npm 12` 起**默认拒绝**。安装脚本已按 manifest 的 `installScripts` 自动放行，并在结束后
-  检查 npm 是否仍报告 `install-scripts ... skipped`，有则**直接报错中止**——半残的原生依赖不会静默通过。
+- `npm 11.x`：**执行全部脚本**，且**不打印**未放行清单（实测 11.19）。
+- `npm 12.x`：**默认拒绝**并打印 blocked 清单（实测 12.2.0，原文见 `BUILD.md` §4.1）。安装脚本先按
+  manifest 的 `installScripts` 放行；若 npm 仍报 blocked，就**按 npm 自己列出的包名并集补跑一次全量
+  `--allow-scripts`**（实测这也覆盖了种子清单里没有的 `@google/genai`），补跑后仍报 blocked 才中止。
+  即：11.x 一次过，12.x 最多两趟，**半残的原生依赖不会静默通过**。
 - `node-pty` 的 `install` 脚本只做一件事：检查 `prebuilds/<platform>-<arch>` 目录是否存在，存在就退出 0，
   不存在才回退 `node-gyp rebuild`。**实测**：`prebuilds/win32-x64/` 里确实有
   `conpty.node`、`conpty_console_list.node`、`conpty` 等预编译产物 → 气隙机上无需编译器、无需下载。
@@ -80,8 +96,8 @@ win32-x64 安装树里的架构绑定包：
 | 项 | 大小 |
 | --- | --- |
 | 单个版本树（`versions\<版本>`） | ~534 MB / 26,582 文件 |
-| 预热 npm cache（`npm-cache\`） | ~287 MB / 2,333 文件 |
-| npmcache 模式整包（cache + tgz + docs） | **~293 MB**（其中 docs 6.6 MB / 568 页） |
+| 预热 npm cache（`npm-cache\`） | ~245–255 MB / ~2.2–2.3k 文件（磁盘 ~267 MB） |
+| npmcache 模式整包（cache + tgz + docs） | **~274 MB**（其中 docs 6.6 MB / 568 页） |
 | app 模式整包（树 + cache + tgz + docs） | ~820 MB |
 | 两版本并存（升级后保留旧版以便回滚） | ~1.1 GB |
 

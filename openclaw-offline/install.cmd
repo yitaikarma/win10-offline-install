@@ -6,6 +6,14 @@ rem Put this file next to Install-OpenClawOffline.ps1 (same folder) and
 rem double-click it. It runs the PowerShell script from its own folder, so
 rem -BundleDir resolves to the right place with no arguments.
 rem
+rem Extra arguments are forwarded to the script, for example:
+rem     install.cmd -Force
+rem     install.cmd -InstallRoot D:\OpenClaw
+rem     install.cmd -BaseUrl http://10.0.0.20:8000/v1 -ModelId qwen3-32b
+rem
+rem -NoProfile matters: a machine-local PowerShell profile can define
+rem variables/aliases and change how this installer behaves.
+rem
 rem ASCII only on purpose: .cmd files are read in the OEM code page and
 rem non-ASCII text here breaks on some systems.
 rem ---------------------------------------------------------------------------
@@ -42,7 +50,7 @@ for /f "delims=" %%v in ('node -v') do set NODEV=%%v
 echo Using node %NODEV%
 echo.
 
-powershell -ExecutionPolicy Bypass -File "%~dp0Install-OpenClawOffline.ps1"
+powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0Install-OpenClawOffline.ps1" %*
 set RC=%ERRORLEVEL%
 
 echo.

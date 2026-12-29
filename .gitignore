@@ -10,4 +10,4 @@ _cachewarm/
 # Windows PowerShell 5.1, the target shell, does not create it.
 StartupProfileData-*
 # 一次性交接用的打包文件（不要让它们进版本库）
-openclaw-offline-*.zip
+*-offline-*.zip

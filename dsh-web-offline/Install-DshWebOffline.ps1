@@ -115,12 +115,31 @@ param(
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 
+# Do NOT trust $PSScriptRoot to locate this script: on some Windows PowerShell hosts it binds
+# as an EMPTY STRING and Split-Path/Join-Path then fail with "cannot bind ... empty string"
+# (README trap 23). Resolve it in the body, three levels deep; the Path-property probe matters
+# because a script BLOCK has no Path and StrictMode makes a missing property terminating.
+$scriptDir = $PSScriptRoot
+if (-not $scriptDir) {
+    $myCommand = $MyInvocation.MyCommand
+    if ($myCommand -and $myCommand.PSObject.Properties['Path'] -and $myCommand.Path) {
+        $scriptDir = Split-Path -Parent $myCommand.Path
+    }
+}
+if (-not $scriptDir) { $scriptDir = (Get-Location).Path }
+
 # Windows PowerShell 5.1 compatibility (the target host shell): Join-Path has no
 # -AdditionalChildPath before PowerShell 6.0, so it must NEVER take three or more
 # positional arguments. Nest the calls:
 #   Join-Path (Join-Path $root 'sub') $leaf
 # Nothing here uses ??, ?:, ::new(), -AsHashtable, $IsWindows, Get-Error or any
 # other PowerShell 6/7-only surface.
+
+# Platform-suffixed package naming is not uniform (README trap 20): win32, windows or the
+# 'win' shorthand (sherpa-onnx-win-x64), scoped or not, optional -msvc suffixes. Shared contract constants (asserted by the
+# preflight against Make/Upgrade/Verify).
+$PlatformPattern = '(^|[-/])(win32|windows|win|darwin|macos|mac|linux|freebsd|android|sunos)-(x64|arm64|arm|ia32|ppc64|s390x|riscv64)(-|$)'
+$Win32X64Pattern = '(^|[-/])(win32|windows|win)-x64(-|$)'
 
 function Write-Step([string]$Text) { Write-Host "`n==> $Text" -ForegroundColor Cyan }
 function Write-Ok([string]$Text)   { Write-Host "    OK  $Text" -ForegroundColor Green }
@@ -230,6 +249,41 @@ function Get-FreePort([int]$Start) {
     return 0
 }
 
+# Platform-suffixed package directories under a node_modules root (README trap 20: the naming
+# is not uniform - win32/windows, scoped or not, -msvc suffixes). Only win32-x64 is valid for
+# this bundle; anything else means the cache or the tree was resolved for another platform.
+function Get-PlatformPackages([string]$NodeModulesRoot) {
+    $native = New-Object System.Collections.Generic.List[string]
+    $foreign = New-Object System.Collections.Generic.List[string]
+    if (-not (Test-Path $NodeModulesRoot)) {
+        return [pscustomobject]@{ Native = @(); Foreign = @() }
+    }
+    $nmRoots = New-Object System.Collections.Generic.List[string]
+    $nmRoots.Add($NodeModulesRoot)
+    foreach ($nested in @(Get-ChildItem -Path $NodeModulesRoot -Recurse -Directory -Filter 'node_modules' -Force -ErrorAction SilentlyContinue)) {
+        $nmRoots.Add($nested.FullName)
+    }
+    $candidates = New-Object System.Collections.Generic.List[string]
+    foreach ($nmRoot in $nmRoots) {
+        foreach ($entry in @(Get-ChildItem -Path $nmRoot -Directory -Force -ErrorAction SilentlyContinue)) {
+            if ($entry.Name -eq 'node_modules') { continue }
+            if ($entry.Name.StartsWith('@')) {
+                foreach ($scoped in @(Get-ChildItem -Path $entry.FullName -Directory -Force -ErrorAction SilentlyContinue)) {
+                    $candidates.Add("$($entry.Name)/$($scoped.Name)")
+                }
+            } else {
+                $candidates.Add($entry.Name)
+            }
+        }
+    }
+    foreach ($name in @($candidates | Sort-Object -Unique)) {
+        if ("$name" -match $PlatformPattern) {
+            if ("$name" -match $Win32X64Pattern) { $native.Add("$name") } else { $foreign.Add("$name") }
+        }
+    }
+    return [pscustomobject]@{ Native = @($native); Foreign = @($foreign) }
+}
+
 # Readiness is an HTTP probe, not a bind test: with a non-loopback -BindHost a
 # loopback bind would succeed and lie about being ready.
 function Test-WebUp([string]$HostName, [int]$Port, [int]$TimeoutSec = 5) {
@@ -279,9 +333,7 @@ Write-Step 'Verifying bundle'
 
 if ($env:OS -ne 'Windows_NT') { throw 'This installer runs on the Windows target host only.' }
 
-if (-not $BundleDir) {
-    if ($PSScriptRoot) { $BundleDir = $PSScriptRoot } else { $BundleDir = (Get-Location).Path }
-}
+if (-not $BundleDir) { $BundleDir = $scriptDir }
 $BundleDir = [System.IO.Path]::GetFullPath($BundleDir)
 $manifestPath = Join-Path $BundleDir 'bundle-manifest.json'
 if (-not (Test-Path $manifestPath)) { throw "bundle-manifest.json not found in $BundleDir. Pass -BundleDir <folder with the bundle contents>." }
@@ -307,9 +359,16 @@ if ($mode -eq 'app') {
 
 $dshVersion = Get-Prop $manifest 'dshVersion'
 if (-not $dshVersion) { throw 'bundle-manifest.json has no dshVersion - this is not a dsh bundle.' }
+# Three-way schema guard: a NEWER schema may carry fields this installer would silently
+# ignore (refuse), an OLDER one is understood (continue, but say so).
 $manifestSchema = Get-Prop $manifest 'schemaVersion'
-if ($null -ne $manifestSchema -and [int]$manifestSchema -ne 1) {
-    throw "Unsupported manifest schemaVersion $manifestSchema (this installer understands 1)."
+if ($null -ne $manifestSchema) {
+    if ([int]$manifestSchema -gt 1) {
+        throw "This bundle declares manifest schemaVersion $manifestSchema; this installer understands 1. Use the Install script that shipped with the bundle."
+    }
+    if ([int]$manifestSchema -lt 1) {
+        Write-Note "Bundle uses the older manifest schemaVersion $manifestSchema - continuing; a newer bundle is recommended."
+    }
 }
 $manifestBuiltOn = Get-Prop $manifest 'builtOn'
 Write-Ok "dsh $dshVersion / mode $mode / built on $manifestBuiltOn"
@@ -396,7 +455,7 @@ $nodeRaw = "$($nodeProbe.Lines | Select-Object -Last 1)".Trim()
 if ($nodeRaw -notmatch '^v(\d+)\.(\d+)\.(\d+)') { throw "Unrecognized Node version: $nodeRaw" }
 $nodeVer = [version]"$($Matches[1]).$($Matches[2]).$($Matches[3])"
 if ($nodeVer -lt [version]$NodeFloor) {
-    throw "Node $nodeRaw is below the $NodeFloor floor this tree needs. Fix with: nvm install 26.7.0 ; nvm use 26.7.0"
+    throw "Node $nodeRaw is below the $NodeFloor floor this tree needs. Fix with: nvm install 26.7.0 ; nvm use 26.7.0 - then REOPEN this shell (nvm rewrites PATH, and this session still has the old one)."
 }
 Write-Ok "node $nodeRaw at $nodeCmd$(if ($nodeFromBundle) { ' (bundled)' } else { '' })"
 Write-Note "Keep the active nvm version >= $NodeFloor. Registered known-good: $NodeKnownGood."
@@ -526,11 +585,37 @@ if ($mode -eq 'app') {
     }
     Write-Ok 'dsh installed from the bundle cache'
 
-    # npm reports the packages whose install scripts it skipped; a skipped one
-    # means an incomplete native dependency, which must not pass silently.
-    $stillSkipped = @($npmRun.Lines | Where-Object { "$_" -match 'install-scripts\s+@?[^\s(]+\s*\(' })
-    if ($stillSkipped.Count -gt 0) {
-        throw "npm skipped install scripts for: $($stillSkipped -join '; '). Native dependencies would be incomplete - fix the allow-scripts list and retry."
+    # npm >=11.16 runs install scripts ONLY for packages named in --allow-scripts and prints
+    # the ones it skipped. A newer upstream dependency can therefore arrive with a script the
+    # manifest never listed - instead of failing the install, re-run once with the union of
+    # what npm itself reported (same recovery the build side uses), then require that nothing
+    # is left skipped. That is what keeps an air-gapped npmcache install from dead-ending.
+    $skipped = New-Object System.Collections.Generic.List[string]
+    foreach ($line in $npmRun.Lines) {
+        if ("$line" -match 'install-scripts\s+(@?[^\s(]+)\s*\(') {
+            $pkg = $Matches[1]
+            $at = $pkg.LastIndexOf('@')
+            if ($at -gt 0) { $pkg = $pkg.Substring(0, $at) }
+            if ($pkg -and -not $skipped.Contains($pkg)) { $skipped.Add($pkg) }
+        }
+    }
+    if ($skipped.Count -gt 0) {
+        Write-Note "npm skipped install scripts for: $($skipped -join ', ')"
+        if (-not $needAllowScripts) { Write-Note 'npm did not need --allow-scripts here, so this may be informational only.' }
+        $allow = (@($allowList) + $skipped | Select-Object -Unique) -join ','
+        $retryArgs = @('install', '-g', $pkgSpec, '--prefix', $versionDir, '--cache', $cacheStage,
+                       '--offline', '--no-audit', '--no-fund', '--os', 'win32', '--cpu', 'x64',
+                       "--allow-scripts=$allow")
+        Write-Host "    npm $($retryArgs -join ' ')"
+        $retryRun = Invoke-Native -Command 'npm' -Arguments $retryArgs -Show
+        if ($retryRun.ExitCode -ne 0) {
+            throw "Re-running the offline install with the full --allow-scripts list failed (exit $($retryRun.ExitCode)): $($skipped -join ', ')"
+        }
+        $stillSkipped = @($retryRun.Lines | Where-Object { "$_" -match 'install-scripts\s+@?[^\s(]+\s*\(' })
+        if ($stillSkipped.Count -gt 0) {
+            throw "npm still reports skipped install scripts after the full re-run: $($stillSkipped -join '; '). Native dependencies would be incomplete."
+        }
+        Write-Ok "install scripts covered: $allow"
     }
 }
 
@@ -562,6 +647,22 @@ if ($missingNative.Count -gt 0) {
     throw "The installed tree is missing win32-x64 native package(s): $($missingNative -join ', '). This bundle cannot run on this host - rebuild it on Windows x64 (mode app) or re-warm the cache for win32-x64 (mode npmcache)."
 }
 Write-Ok "$($declaredNative.Count) architecture-bound package(s) present"
+
+# The recorded list proves the expected packages are there; this scan proves nothing ELSE
+# (i.e. no darwin/linux build) slipped in from a mis-warmed cache. On the target this is the
+# last chance to catch a bundle whose cache was warmed for the wrong platform.
+$installedScan = Get-PlatformPackages (Get-AppModulesDir $versionDir)
+if ($installedScan.Foreign.Count -gt 0) {
+    throw "The installed tree contains packages for another platform: $($installedScan.Foreign -join ', '). This bundle cannot run on this host - rebuild it on Windows x64 (mode app) or re-warm the cache for win32-x64 (mode npmcache)."
+}
+Write-Ok "$($installedScan.Native.Count) win32-x64 platform package(s), no foreign platform packages"
+
+# Informational: prebuilt binaries are chosen per platform+ABI, so keeping the target on the
+# same Node major as the build machine removes a whole class of native-load failures.
+$buildNode = Get-Prop $manifest 'nodeVersionUsed'
+if ($buildNode -and $buildNode -ne $nodeRaw) {
+    Write-Note "This bundle was built with Node $buildNode; this host runs $nodeRaw. Native prebuilts are Node-API based, but matching versions is the safe choice."
+}
 
 $launcher = Get-ChildItem -Path $versionDir -File -ErrorAction SilentlyContinue |
             Where-Object { $_.BaseName -eq 'dsh' -and $_.Extension -in '.cmd', '.ps1', '.exe' } |
@@ -723,7 +824,14 @@ if (Test-Path $docsStage) {
 
 # ---------------------------------------------------------------- model endpoint
 $dshHome = [Environment]::GetEnvironmentVariable('DSH_HOME')
-if (-not $dshHome) { $dshHome = Join-Path $env:USERPROFILE '.dsh' }
+if (-not $dshHome) {
+    # USERPROFILE -> HOME -> cwd: the target is Windows, but the same code path is exercised
+    # on a Unix build host during verification (README trap 22).
+    $homeForDsh = $env:USERPROFILE
+    if (-not $homeForDsh) { $homeForDsh = $env:HOME }
+    if (-not $homeForDsh) { $homeForDsh = (Get-Location).Path }
+    $dshHome = Join-Path $homeForDsh '.dsh'
+}
 $profileDir = Join-Path (Join-Path $dshHome 'profiles') 'web'
 $patchPath = Join-Path $profileDir 'cordis.patch.yml'
 

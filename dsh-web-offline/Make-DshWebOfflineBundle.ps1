@@ -74,7 +74,7 @@ param(
     [ValidateSet('app', 'npmcache')][string]$Mode = 'app',
     [string]$DshVersion = 'latest',
     [ValidateSet('latest', 'next', 'alpha')][string]$Channel = 'latest',
-    [string]$OutDir = (Join-Path (Get-Location) 'dsh-web-offline-bundle'),
+    [string]$OutDir = '',
     [switch]$IncludeNode,
     [string]$NodeVersion = '',
     [switch]$SkipDocs,
@@ -84,6 +84,29 @@ param(
 
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
+
+# Do NOT trust $PSScriptRoot to locate this script: on some Windows PowerShell hosts it binds
+# as an EMPTY STRING (measured on a real build machine: the first preflight run on F: died),
+# and Split-Path/Join-Path then fail with "cannot bind ... empty string". Resolve it in the
+# body, three levels deep. The Path-property probe matters: a script BLOCK has no Path, and
+# under Set-StrictMode reading a missing property is a terminating error.
+$scriptDir = $PSScriptRoot
+if (-not $scriptDir) {
+    $myCommand = $MyInvocation.MyCommand
+    if ($myCommand -and $myCommand.PSObject.Properties['Path'] -and $myCommand.Path) {
+        $scriptDir = Split-Path -Parent $myCommand.Path
+    }
+}
+if (-not $scriptDir) { $scriptDir = (Get-Location).Path }
+
+# USERPROFILE/APPDATA do not exist on a Unix build host, and Join-Path with a $null Path is a
+# parameter-binding TERMINATING error (measured: this killed -Mode npmcache at the residue
+# snapshot). Resolve them once, with fallbacks, and use these two names everywhere.
+$residueHome = $env:USERPROFILE
+if (-not $residueHome) { $residueHome = $env:HOME }
+if (-not $residueHome) { $residueHome = (Get-Location).Path }
+$residueAppData = $env:APPDATA
+if (-not $residueAppData) { $residueAppData = (Get-Location).Path }
 
 # Windows PowerShell 5.1 compatibility (the build host may be the same 5.1 shell
 # the target uses): Join-Path has no -AdditionalChildPath before PowerShell 6.0,
@@ -122,17 +145,17 @@ $InstallScriptPackages = @(
     'protobufjs',
     '@deepseek-ai/dsh-subprocess-local'
 )
-# Architecture-bound packages expected in a win32-x64 tree. The install script
-# verifies these after materializing the tree; a missing one means the bundle
-# was resolved for the wrong platform.
-$NativePackages = @(
-    '@koromix/koffi-win32-x64',
-    '@img/sharp-win32-x64',
-    '@vscode/ripgrep-win32-x64',
-    'sherpa-onnx-win-x64',
-    '@deepseek-ai/libreoffice-kit-win32-x64',
-    'node-addon-require-builtin-win32-x64-msvc'
-)
+# Platform-suffixed package names are NOT enumerated here on purpose: the list changes with
+# every upstream release, and a hardcoded list silently misses a new native dependency. The
+# tree is scanned instead (Get-PlatformPackages): anything that is not win32-x64 fails the
+# build, and whatever IS found is recorded in the manifest. The names expected for the
+# currently validated version live in BUILD.md section 4, as a checklist rather than code.
+#
+# Naming is not uniform (README trap 20) - all of these shapes exist upstream:
+#   koffi-darwin-arm64 (suffix), @esbuild/darwin-arm64 (scoped, no leading dash),
+#   sqlite-vec-windows-x64 (windows, not win32), node-addon-require-builtin-win32-x64-msvc.
+$PlatformPattern  = '(^|[-/])(win32|windows|win|darwin|macos|mac|linux|freebsd|android|sunos)-(x64|arm64|arm|ia32|ppc64|s390x|riscv64)(-|$)'
+$Win32X64Pattern  = '(^|[-/])(win32|windows|win)-x64(-|$)'
 
 function Write-Step([string]$Text) { Write-Host "`n==> $Text" -ForegroundColor Cyan }
 function Write-Ok([string]$Text)   { Write-Host "    OK  $Text" -ForegroundColor Green }
@@ -328,15 +351,10 @@ function ConvertTo-CrlfText([string]$Path, [switch]$Bom) {
 # on Unix, where USERPROFILE/APPDATA do not exist and Join-Path would throw on a
 # null Path, so every root is resolved defensively.
 function Get-ResidueSnapshot {
-    $homeDir = $env:USERPROFILE
-    if (-not $homeDir) { $homeDir = $env:HOME }
-    $appData = $env:APPDATA
     $tasks = 0
     try { $tasks = @(Get-ScheduledTask -TaskName 'DshWeb*' -ErrorAction SilentlyContinue).Count } catch { $tasks = -1 }
-    $stateExists = $false
-    if ($homeDir) { $stateExists = Test-Path (Join-Path $homeDir '.dsh') }
-    $npmDirExists = $false
-    if ($appData) { $npmDirExists = Test-Path (Join-Path $appData 'npm') }
+    $stateExists = Test-Path (Join-Path $residueHome '.dsh')
+    $npmDirExists = Test-Path (Join-Path $residueAppData 'npm')
     [pscustomobject]@{
         DshHome      = $stateExists
         NpmGlobalDir = $npmDirExists
@@ -381,6 +399,10 @@ if ($hostNodeRaw -notmatch '^v(\d+)\.(\d+)\.(\d+)') { throw "Unrecognized Node v
 $hostNode = [version]"$($Matches[1]).$($Matches[2]).$($Matches[3])"
 if ($hostNode -lt [version]$NodeFloor) { throw "Local Node $hostNodeRaw is below the $NodeFloor floor this tree needs." }
 Write-Ok "Local Node $hostNodeRaw (floor $NodeFloor)"
+# Native prebuilts are selected per platform+ABI, so the target should run the same Node the
+# bundle was built with. This cannot be enforced from here (the target is another machine),
+# so say it now and record nodeVersionUsed in the manifest for the installer to compare.
+Write-Note "Reminder: install the same Node version on the air-gapped host (this build uses $hostNodeRaw)."
 
 $npmProbe = Invoke-Native -Command 'npm' -Arguments @('--version')
 $npmVerRaw = "$($npmProbe.Lines | Select-Object -Last 1)".Trim()
@@ -394,7 +416,7 @@ $needAllowScripts = ($npmMajor -gt 11) -or ($npmMajor -eq 11 -and $npmMinor -ge 
 Write-Ok "Local npm $npmVerRaw (needs --allow-scripts: $needAllowScripts)"
 
 $residueBefore = Get-ResidueSnapshot
-Write-Ok "Baseline: .dsh=$($residueBefore.DshHome), `$env:APPDATA\npm=$($residueBefore.NpmGlobalDir), DshWeb tasks=$($residueBefore.DshTasks)"
+Write-Ok "Baseline: state-dir present=$($residueBefore.DshHome), npm-prefix present=$($residueBefore.NpmGlobalDir), DshWeb tasks=$($residueBefore.DshTasks)"
 
 # npm's global layout differs by platform: <prefix>\node_modules on Windows,
 # <prefix>/lib/node_modules on Unix. Both are probed so this script behaves the
@@ -415,8 +437,15 @@ if ($platProbe.ExitCode -eq 0) { $hostPlatformLabel = "$($platProbe.Lines | Sele
 Write-Step 'Resolving versions'
 
 if ($DshVersion -eq 'latest') {
-    $viewProbe = Invoke-Native -Command 'npm' -Arguments @('view', "$DshPackage@$Channel", 'version')
-    $resolvedDsh = "$($viewProbe.Lines | Select-Object -Last 1)".Trim()
+    # npm view goes through npm's DEFAULT cache (the bundle cache does not exist yet), and a
+    # root-owned ~/.npm is a known failure on build machines (README trap 19). Never trust
+    # the output: npm prints notices to the same stream, so pick the line that looks like a
+    # version and require a zero exit code. Otherwise an error string could ship as a version.
+    $viewProbe = Invoke-NpmWithRetry -Arguments @('view', "$DshPackage@$Channel", 'version')
+    $resolvedDsh = "$(@($viewProbe.Lines | Where-Object { "$_" -match '^\d+\.\d+\.\d+' }) | Select-Object -Last 1)".Trim()
+    if ($viewProbe.ExitCode -ne 0 -or -not ($resolvedDsh -match '^\d+\.\d+\.\d+')) {
+        throw "Could not resolve $DshPackage@$Channel from npm (npm exit $($viewProbe.ExitCode)). Fix registry/cache access (BUILD.md section 6 - a root-owned npm cache is the usual cause: set `$env:npm_config_cache) or pin the version: -DshVersion <version>."
+    }
 } else {
     $resolvedDsh = $DshVersion
 }
@@ -456,6 +485,9 @@ if ($IncludeNode) {
 }
 
 # ---------------------------------------------------------------- staging
+# Default output follows THIS SCRIPT, not the current directory, so the same command works
+# from any cwd (BUILD.md documents it as "no parameters needed").
+if (-not $OutDir) { $OutDir = Join-Path $scriptDir 'dsh-web-offline-bundle' }
 $bundleRoot = [System.IO.Path]::GetFullPath($OutDir)
 # This section wipes $bundleRoot, so refuse anything that is not clearly ours.
 $driveRoot = [System.IO.Path]::GetPathRoot($bundleRoot)
@@ -583,58 +615,74 @@ if ($Mode -eq 'app') {
     Write-Ok 'cache warmed'
 }
 
-# npm 11 nests a global install's dependency tree under the package
-# (<prefix>\node_modules\@deepseek-ai\dsh\node_modules\<pkg>) instead of hoisting
-# it to <prefix>\node_modules\<pkg>, so a fixed probe path misses every native
-# package and would reject a perfectly good bundle. Probe the known layouts and
-# fall back to a bounded search by directory name.
-function Test-PackageUnder([string]$Root, [string]$PackageName) {
-    $parts = $PackageName.Split('/')
-    $leaf = $parts[$parts.Count - 1]
-    $scope = $null
-    if ($parts.Count -gt 1) { $scope = $parts[0] }
-    $winModules   = Join-Path $Root 'node_modules'
-    $unixModules  = Join-Path (Join-Path $Root 'lib') 'node_modules'
-    $winNested    = Join-Path (Join-Path (Join-Path $winModules '@deepseek-ai') 'dsh') 'node_modules'
-    $unixNested   = Join-Path (Join-Path (Join-Path $unixModules '@deepseek-ai') 'dsh') 'node_modules'
-    $bases = @($winModules, $winNested, $unixModules, $unixNested)
-    foreach ($base in $bases) {
-        if (-not (Test-Path $base)) { continue }
-        $dir = $base
-        if ($scope) { $dir = Join-Path $dir $scope }
-        $dir = Join-Path $dir $leaf
-        if (Test-Path (Join-Path $dir 'package.json')) { return $true }
+# Platform-suffixed package directories under a node_modules root. npm resolves only the
+# target platform's optional deps, so anything that is not *-win32-x64 means the tree was
+# resolved for the wrong platform - and an air-gapped host cannot repair that. Scoped
+# packages (@scope/name) are inspected one level deep. Recursion is mandatory: npm nests a
+# global install's dependencies inside the package (README trap 17), so a top-level scan
+# finds nothing on a Unix build host.
+function Get-PlatformPackages([string]$NodeModulesRoot) {
+    $native = New-Object System.Collections.Generic.List[string]
+    $foreign = New-Object System.Collections.Generic.List[string]
+    if (-not (Test-Path $NodeModulesRoot)) {
+        return [pscustomobject]@{ Native = @(); Foreign = @() }
     }
-    foreach ($hit in @(Get-ChildItem -Path $Root -Recurse -Directory -Filter $leaf -ErrorAction SilentlyContinue)) {
-        if ($scope -and $hit.Parent.Name -ne $scope) { continue }
-        if (Test-Path (Join-Path $hit.FullName 'package.json')) { return $true }
+    $nmRoots = New-Object System.Collections.Generic.List[string]
+    $nmRoots.Add($NodeModulesRoot)
+    foreach ($nested in @(Get-ChildItem -Path $NodeModulesRoot -Recurse -Directory -Filter 'node_modules' -Force -ErrorAction SilentlyContinue)) {
+        $nmRoots.Add($nested.FullName)
     }
-    return $false
+    $candidates = New-Object System.Collections.Generic.List[string]
+    foreach ($nmRoot in $nmRoots) {
+        foreach ($entry in @(Get-ChildItem -Path $nmRoot -Directory -Force -ErrorAction SilentlyContinue)) {
+            if ($entry.Name -eq 'node_modules') { continue }
+            if ($entry.Name.StartsWith('@')) {
+                foreach ($scoped in @(Get-ChildItem -Path $entry.FullName -Directory -Force -ErrorAction SilentlyContinue)) {
+                    $candidates.Add("$($entry.Name)/$($scoped.Name)")
+                }
+            } else {
+                $candidates.Add($entry.Name)
+            }
+        }
+    }
+    foreach ($name in @($candidates | Sort-Object -Unique)) {
+        if ("$name" -match $PlatformPattern) {
+            if ("$name" -match $Win32X64Pattern) { $native.Add("$name") } else { $foreign.Add("$name") }
+        }
+    }
+    return [pscustomobject]@{ Native = @($native); Foreign = @($foreign) }
 }
 
-# ---------------------------------------------------------------- native package check
-# An app tree resolved for the wrong platform is the failure this catches: the
-# native packages would be darwin-arm64 (or whatever built it) and the target
-# host cannot replace them without a registry.
+# npm's global layout differs by platform (Windows: <prefix>\node_modules; Unix:
+# <prefix>/lib/node_modules). Scanning only the Windows path on a macOS build host finds
+# nothing, which used to look like "the cross-warm pulled no platform packages".
+function Get-NpmGlobalModulesRoot([string]$Prefix) {
+    $candidates = @(
+        (Join-Path $Prefix 'node_modules'),
+        (Join-Path (Join-Path $Prefix 'lib') 'node_modules')
+    )
+    foreach ($candidate in $candidates) { if (Test-Path $candidate) { return $candidate } }
+    return $candidates[0]
+}
+
+# ---------------------------------------------------------------- platform check
+# A tree resolved for another platform (e.g. darwin-arm64 optional deps warmed on this Mac)
+# is useless on the target and cannot be repaired there. Fail the build instead. The positive
+# list is whatever the scan finds, so this stays correct across upstream releases.
 Write-Step 'Checking architecture-bound packages'
-$appModules  = Get-ModulesDir $stageApp
-$warmModules = Get-ModulesDir (Join-Path $bundleRoot '_cachewarm')
-$nativeFound   = New-Object System.Collections.Generic.List[string]
-$nativeMissing = New-Object System.Collections.Generic.List[string]
-foreach ($native in $NativePackages) {
-    $found = $false
-    foreach ($root in @($stageApp, (Join-Path $bundleRoot '_cachewarm'))) {
-        if (Test-PackageUnder $root $native) { $found = $true; break }
-    }
-    if ($found) { $nativeFound.Add($native) } else { $nativeMissing.Add($native) }
+$platformScanRoot = $null
+if ($Mode -eq 'app') { $platformScanRoot = Get-NpmGlobalModulesRoot $stageApp }
+else { $platformScanRoot = Get-NpmGlobalModulesRoot (Join-Path $bundleRoot '_cachewarm') }
+$platformScan = Get-PlatformPackages $platformScanRoot
+$nativePackages = @($platformScan.Native)
+if ($platformScan.Foreign.Count -gt 0) {
+    throw "The staged tree resolved packages for the wrong platform: $($platformScan.Foreign -join ', '). Rebuild for $TargetPlatform (mode app on Windows x64, or mode npmcache with the --os/--cpu pinning)."
 }
-if ($nativeFound.Count -gt 0) { Write-Ok "present: $($nativeFound -join ', ')" }
-if ($nativeMissing.Count -gt 0) {
-    if ($Mode -eq 'app') {
-        throw "The app tree is missing win32-x64 native package(s): $($nativeMissing -join ', '). This bundle would not run on the target host - rebuild it on Windows x64."
-    }
-    throw "The warmed tree is missing win32-x64 native package(s): $($nativeMissing -join ', '). The cache would not satisfy the target's offline install - rebuild with -Mode npmcache on a host that can reach the registry."
+if ($nativePackages.Count -eq 0) {
+    throw "No $TargetPlatform platform package was found under $platformScanRoot. Either the install/warm did not pull the win32-x64 optional deps (partial or offline cache) or the prefix layout is unexpected - both mean the target would end up with an incomplete tree."
 }
+Write-Ok "$($nativePackages.Count) $TargetPlatform package(s), no foreign platform packages"
+Write-Host "        $($nativePackages -join ', ')"
 
 # ---------------------------------------------------------------- upgrade artifact
 Write-Step "Packaging the upgrade artifact"
@@ -677,7 +725,7 @@ if ($SkipDocs) {
     if (-not (Test-Path $docsDst)) { New-Item -ItemType Directory -Force -Path $docsDst | Out-Null }
 
     # Authored docs: the air-gapped host cannot read the repo or the website.
-    $authoredSrc = Join-Path $PSScriptRoot 'docs'
+    $authoredSrc = Join-Path $scriptDir 'docs'
     if (Test-Path $authoredSrc) {
         $rc = Invoke-CopyTree $authoredSrc $docsDst
         if ($rc -ge 8) { Write-Note "authored docs copy failed (robocopy exit $rc)" }
@@ -728,8 +776,9 @@ if ($SkipDocs) {
 # from it works.
 foreach ($name in @('UPGRADE.md', 'UPGRADE-BRIEF.md',
                     'Install-DshWebOffline.ps1', 'Upgrade-DshWebOffline.ps1',
+                    'Verify-DshWebBundle.ps1',
                     'install.cmd', 'upgrade.cmd')) {
-    $src = Join-Path $PSScriptRoot $name
+    $src = Join-Path $scriptDir $name
     if (Test-Path $src) {
         Copy-Item -Path $src -Destination (Join-Path $bundleRoot $name) -Force
     } else {
@@ -816,13 +865,14 @@ $manifest = [ordered]@{
     tarballSha256        = $tarballHash
     defaultWebPort       = $DefaultWebPort
     installScripts        = $InstallScriptPackages
-    nativePackages       = $NativePackages
+    nativePackages       = $nativePackages
     appFileCount         = $appFiles.Count
     appBytes             = $appBytes
     cacheFileCount       = $cacheFiles.Count
     cacheBytes           = $cacheBytes
     docsFileCount        = $docsFiles.Count
     npmVersionUsed       = $npmVerRaw
+    nodeVersionUsed      = $hostNodeRaw
 }
 $manifest | ConvertTo-Json -Depth 5 | Set-Content -Path (Join-Path $bundleRoot 'bundle-manifest.json') -Encoding UTF8
 Write-Ok "dsh $installedVersion / mode $Mode / $($appFiles.Count) app file(s) / $([math]::Round([double]$appBytes/1MB,1)) MB"
@@ -933,8 +983,8 @@ Write-Host 'The _download\ and _cachewarm\ staging folders can be deleted first 
 Write-Step 'Residue check'
 $residueAfter = Get-ResidueSnapshot
 $findings = @()
-if (-not $residueBefore.DshHome -and $residueAfter.DshHome) { $findings += "$env:USERPROFILE\.dsh was created" }
-if (-not $residueBefore.NpmGlobalDir -and $residueAfter.NpmGlobalDir) { $findings += "$env:APPDATA\npm was created" }
+if (-not $residueBefore.DshHome -and $residueAfter.DshHome) { $findings += "$(Join-Path $residueHome '.dsh') was created" }
+if (-not $residueBefore.NpmGlobalDir -and $residueAfter.NpmGlobalDir) { $findings += "$(Join-Path $residueAppData 'npm') was created" }
 if ($residueAfter.DshTasks -ge 0 -and $residueBefore.DshTasks -ge 0 -and $residueAfter.DshTasks -gt $residueBefore.DshTasks) {
     $findings += 'a DshWeb scheduled task was created'
 }
